@@ -1,23 +1,78 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-set "PYTHON_EXE=%~dp0.venv\Scripts\python.exe"
-if exist "%PYTHON_EXE%" (
-    "%PYTHON_EXE%" "%~dp0app.py"
-    goto :end
-)
-where py >nul 2>nul
+
+where ffmpeg >nul 2>nul
+if errorlevel 1 goto :no_ffmpeg
+where ffprobe >nul 2>nul
+if errorlevel 1 goto :no_ffmpeg
+
+set "VENV_DIR=%~dp0.venv"
+set "PYTHON_EXE=%VENV_DIR%\Scripts\python.exe"
+set "MARKER=%VENV_DIR%\.deps_installed"
+
+if exist "%PYTHON_EXE%" goto :check_deps
+
+call :find_python
+if errorlevel 1 goto :no_python
+
+echo First-time setup: creating virtual environment in .venv...
+%BASE_PY% -m venv "%VENV_DIR%"
+if errorlevel 1 goto :setup_failed
+goto :install_deps
+
+:check_deps
+if exist "%MARKER%" goto :run
+"%PYTHON_EXE%" -c "import numpy, PySide6" >nul 2>nul
 if not errorlevel 1 (
-    py -3 "%~dp0app.py"
-    goto :end
+    type nul > "%MARKER%"
+    goto :run
 )
-where python >nul 2>nul
+
+:install_deps
+echo Installing dependencies from requirements.txt (this only happens once)...
+"%PYTHON_EXE%" -m pip install -r "%~dp0requirements.txt"
+if errorlevel 1 goto :setup_failed
+type nul > "%MARKER%"
+
+:run
+"%PYTHON_EXE%" "%~dp0app.py"
+set "EXIT_CODE=%errorlevel%"
+if not "%EXIT_CODE%"=="0" pause
+exit /b %EXIT_CODE%
+
+:find_python
+set "BASE_PY="
+py -3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>nul
 if not errorlevel 1 (
-    python "%~dp0app.py"
-    goto :end
+    set "BASE_PY=py -3"
+    exit /b 0
 )
-echo Python 3.10+ was not found. Install Python and dependencies from requirements.txt.
+python -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>nul
+if not errorlevel 1 (
+    set "BASE_PY=python"
+    exit /b 0
+)
+exit /b 1
+
+:no_python
+echo Python 3.10 or newer was not found.
+echo Install it in PowerShell or Command Prompt with:
+echo   winget install Python.Python.3.12
+echo Then close this window and double-click launch.bat again.
 pause
 exit /b 1
-:end
-if errorlevel 1 pause
+
+:no_ffmpeg
+echo FFmpeg (ffmpeg and ffprobe) was not found on PATH.
+echo Install it in PowerShell or Command Prompt with:
+echo   winget install Gyan.FFmpeg
+echo Then close this window and double-click launch.bat again.
+pause
+exit /b 1
+
+:setup_failed
+echo.
+echo Setup failed. Check the messages above, then try running launch.bat again.
+pause
+exit /b 1

@@ -22,18 +22,26 @@ Built with FFmpeg, NumPy, and PySide6, it batch-scans a folder of videos, ranks 
 
 ## Setup
 
+1. **Install Python 3.10+ and FFmpeg** (if you don't already have them). On Windows 10/11, the easiest way is with `winget` in PowerShell or Command Prompt:
+
+   ```powershell
+   winget install Python.Python.3.12
+   winget install Gyan.FFmpeg
+   ```
+
+2. **Download and extract** the latest zip from the [Releases](https://github.com/Lightman/video-loop-finder/releases/latest) page (or clone this repo).
+3. **Double-click `launch.bat`.** On the first run, it automatically creates `.venv`, installs `requirements.txt`, checks for FFmpeg, and starts the app. Subsequent launches start right away.
+
+<details>
+<summary>Manual setup (command line)</summary>
+
 ```powershell
 python -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
-```
-
-Launch the app by double-clicking `launch.bat`, or run:
-
-```powershell
 .venv\Scripts\python.exe app.py
 ```
 
-> If `.venv` is not present, `launch.bat` falls back to system Python (`py -3` or `python`), assuming dependencies are already installed.
+</details>
 
 ## Usage
 
