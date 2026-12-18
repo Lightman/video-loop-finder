@@ -49,6 +49,7 @@ python -m venv .venv
 2. Adjust the duration window and thresholds if needed, then click **Start scan**.
 3. As each file finishes, its ranked candidates appear in the **Candidates** table and a `<video>.loops.txt` file is written next to the source video.
 4. Select any candidate row (or click **Preview selected**) to open the resizable looping preview window. Use **Pause / Resume** or **Restart** to inspect the seam; closing the window stops playback, and temporary preview files are removed automatically on exit.
+5. To review saved results later without rescanning, click **Load Results from TXT** and select one or more `.loops.txt` report files to load their candidates back into the table for previewing.
 
 ### Scan Settings
 

@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDoub
     QPushButton, QSpinBox, QProgressBar, QSplitter, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget, QHeaderView)
 
-from detector import VIDEO_EXTENSIONS, Settings, _float_or, timestamp, tool, worker
+from detector import VIDEO_EXTENSIONS, Settings, _float_or, read_report, timestamp, tool, worker
 
 
 class BatchRunner(QObject):
@@ -245,6 +245,7 @@ class MainWindow(QMainWindow):
         self.resize(1100, 790)
         self.settings = settings if settings is not None else QSettings("Video Loop Finder", "Video Loop Finder")
         self._closed = False
+        self._restoring = True
         self.thread = None
         self.runner = None
         self.preview_threads = []
@@ -263,7 +264,11 @@ class MainWindow(QMainWindow):
         self.audio.setVolume(0)
         self.player.setAudioOutput(self.audio)
         self._build()
-        self._restore_state()
+        try:
+            self._restore_state()
+        finally:
+            self._restoring = False
+        self._connect_preference_persistence()
 
     def _build(self):
         root = QWidget()
@@ -419,12 +424,17 @@ class MainWindow(QMainWindow):
         candidates_header = QHBoxLayout()
         candidates_header.addWidget(QLabel("Candidates"), 0, Qt.AlignmentFlag.AlignBottom)
         candidates_header.addStretch()
+        self.load_results = QPushButton("Load Results from TXT")
+        self.load_results.setProperty("role", "secondary")
+        self.load_results.setToolTip("Load saved loop candidates from one or more .loops.txt report files.")
+        self.load_results.clicked.connect(self._load_results_dialog)
+        candidates_header.addWidget(self.load_results)
         self.preview_selected = QPushButton("Preview selected")
         self.preview_selected.setProperty("role", "secondary")
         self.preview_selected.setEnabled(False)
         self.preview_selected.clicked.connect(self._selected)
         candidates_header.addWidget(self.preview_selected)
-        self.empty_state = QLabel("Candidates will appear here as files finish scanning.")
+        self.empty_state = QLabel("Candidates will appear here as files finish scanning, or load saved .loops.txt reports.")
         self.empty_state.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty_state.setStyleSheet("padding: 6px; color: palette(window-text);")
         self.empty_state.setWordWrap(True)
@@ -453,10 +463,23 @@ class MainWindow(QMainWindow):
         self.candidates.cellClicked.connect(lambda *_: self._selected())
 
     def _reset_preferences(self):
-        for widget, value in ((self.minimum, 5), (self.maximum, 30), (self.rate, 5),
-                              (self.count, 10), (self.min_visual, 0.95), (self.min_motion, 0.95)):
-            widget.setValue(value)
-        self.parallel.setCurrentIndex(self.parallel.findData(0))
+        self._restoring = True
+        try:
+            for widget, value in ((self.minimum, 5), (self.maximum, 30), (self.rate, 5),
+                                  (self.count, 10), (self.min_visual, 0.95), (self.min_motion, 0.95)):
+                widget.setValue(value)
+            self.parallel.setCurrentIndex(self.parallel.findData(0))
+        finally:
+            self._restoring = False
+        self._save_preferences()
+
+    def _connect_preference_persistence(self):
+        for widget in (self.minimum, self.maximum, self.rate, self.count,
+                       self.min_visual, self.min_motion):
+            widget.valueChanged.connect(self._save_preferences)
+            widget.editingFinished.connect(self._save_preferences)
+        self.parallel.currentIndexChanged.connect(self._save_preferences)
+        self.folder.textChanged.connect(self._save_preferences)
 
     def _configure_table(self, table, widths):
         table.setAlternatingRowColors(True)
@@ -483,12 +506,19 @@ class MainWindow(QMainWindow):
                             ("min_visual", self.min_visual), ("min_motion", self.min_motion)):
             saved = self.settings.value("preferences/" + key)
             if saved is not None:
-                widget.setValue(float(saved) if isinstance(widget, QDoubleSpinBox) else int(saved))
+                try:
+                    value = float(saved)
+                    widget.setValue(value if isinstance(widget, QDoubleSpinBox) else round(value))
+                except (TypeError, ValueError):
+                    pass
         parallel = self.settings.value("preferences/parallel")
         if parallel is not None:
-            index = self.parallel.findData(int(parallel))
-            if index >= 0:
-                self.parallel.setCurrentIndex(index)
+            try:
+                index = self.parallel.findData(round(float(parallel)))
+                if index >= 0:
+                    self.parallel.setCurrentIndex(index)
+            except (TypeError, ValueError):
+                pass
         folder = self.settings.value("preferences/folder")
         if folder:
             self.folder.setText(str(folder))
@@ -508,15 +538,27 @@ class MainWindow(QMainWindow):
             widths = self.settings.value("columns/" + name + "_widths")
             if isinstance(widths, list) and len(widths) == table.columnCount():
                 for column, width in enumerate(widths):
-                    table.setColumnWidth(column, int(width))
+                    try:
+                        table.setColumnWidth(column, int(width))
+                    except (TypeError, ValueError):
+                        pass
 
-    def _save_state(self):
+    def _save_preferences(self, *_):
+        if self._restoring:
+            return
         for key, widget in (("minimum", self.minimum), ("maximum", self.maximum),
                             ("rate", self.rate), ("count", self.count),
                             ("min_visual", self.min_visual), ("min_motion", self.min_motion)):
             self.settings.setValue("preferences/" + key, widget.value())
         self.settings.setValue("preferences/parallel", self.parallel.currentData())
         self.settings.setValue("preferences/folder", self.folder.text())
+        self.settings.sync()
+
+    def _save_state(self):
+        for widget in (self.minimum, self.maximum, self.rate, self.count,
+                       self.min_visual, self.min_motion):
+            widget.interpretText()
+        self._save_preferences()
         self.settings.setValue("window/geometry", self.saveGeometry())
         self.settings.setValue("window/splitter", self.splitter.saveState())
         self.settings.setValue("window/preview_geometry", self.preview_window.saveGeometry())
@@ -535,7 +577,125 @@ class MainWindow(QMainWindow):
         if selected:
             self.folder.setText(selected)
 
+    def _reset_preview_state(self):
+        self.current_key = None
+        for preview_worker in list(self.preview_workers.values()):
+            preview_worker.cancel()
+        self.preview_pending.clear()
+        self.preview_window.close()
+        self.file_origins.clear()
+
+    def _insert_candidate_rows(self, insert_at: int, path: str, candidates: list[dict]):
+        for offset, candidate in enumerate(candidates):
+            row = insert_at + offset
+            self.candidates.insertRow(row)
+            values = [Path(path).name, timestamp(candidate["start"]), timestamp(candidate["end"]),
+                      f"{candidate['end'] - candidate['start']:.3f}s", f"{candidate['visual']:.3f}",
+                      f"{candidate['motion']:.3f}", ", ".join(candidate["warnings"])]
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setData(Qt.ItemDataRole.UserRole, (path, candidate))
+                if column == 0:
+                    tip = path
+                elif column in (4, 5):
+                    tip = f"{value} (combined: {candidate['score']:.3f})"
+                else:
+                    tip = value
+                item.setToolTip(tip)
+                self.candidates.setItem(row, column, item)
+            self.empty_state.hide()
+
+    def _load_results_dialog(self):
+        if self.thread and self.thread.isRunning():
+            return
+        start_dir = self.folder.text().strip()
+        if not start_dir or not Path(start_dir).is_dir():
+            start_dir = str(Path.home())
+        selected, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Load Results from TXT",
+            start_dir,
+            "Text files (*.txt);;All files (*)",
+        )
+        if selected:
+            self._load_report_files(sorted(selected))
+
+    def _load_report_files(self, report_paths: list[str | Path], show_dialogs: bool = True):
+        loaded: list[dict] = []
+        errors: list[str] = []
+        for report_path in report_paths:
+            try:
+                loaded.append(read_report(Path(report_path)))
+            except Exception as exc:
+                errors.append(f"{Path(report_path).name}: {exc}")
+        if not loaded:
+            if show_dialogs and errors:
+                preview = "\n".join(errors[:10])
+                if len(errors) > 10:
+                    preview += f"\n…and {len(errors) - 10} more"
+                QMessageBox.warning(self, "Load Results from TXT",
+                                    "Could not load any valid report files:\n\n" + preview)
+            return 0, errors
+
+        self._reset_preview_state()
+        self.candidates.setRowCount(0)
+        self.preview_selected.setEnabled(False)
+        self.files.setRowCount(len(loaded))
+        self.row_by_path = {}
+        self.file_progress = {}
+        missing_videos: list[str] = []
+        total_candidates = 0
+
+        for row, entry in enumerate(loaded):
+            path = entry["path"]
+            report_name = Path(entry["report"]).name
+            count = len(entry["results"])
+            video_exists = Path(path).is_file()
+            if not video_exists:
+                missing_videos.append(f"{Path(path).name} (from {report_name})")
+            self.file_origins[path] = _float_or(entry.get("info", {}).get("start_time"))
+            if count == 0 and entry.get("reason"):
+                stage = f"Loaded: 0 candidates ({entry['reason']}) — {report_name}"
+            elif not video_exists:
+                stage = f"Loaded: {count} candidates (video file missing); {report_name}"
+            else:
+                stage = f"Loaded: {count} candidates; {report_name}"
+            self._file_row(row, path, stage, "100%")
+            self.row_by_path.setdefault(path, row)
+            self.file_progress[path] = 1.0
+            self._insert_candidate_rows(self.candidates.rowCount(), path, entry["results"])
+            total_candidates += count
+
+        self.total = self.completed = len(loaded)
+        self.overall_progress.setValue(1000)
+        cand_word = "candidate" if total_candidates == 1 else "candidates"
+        report_word = "report" if len(loaded) == 1 else "reports"
+        self.overall.setText(f"Loaded {total_candidates} {cand_word} from {len(loaded)} {report_word}")
+        if total_candidates == 0:
+            self.empty_state.setText("No candidates found in the selected TXT reports.")
+            self.empty_state.show()
+
+        if show_dialogs and (errors or missing_videos):
+            parts = []
+            if errors:
+                listed = "\n".join(errors[:8])
+                if len(errors) > 8:
+                    listed += f"\n…and {len(errors) - 8} more"
+                parts.append("Skipped unreadable/invalid files:\n" + listed)
+            if missing_videos:
+                listed = "\n".join(missing_videos[:8])
+                if len(missing_videos) > 8:
+                    listed += f"\n…and {len(missing_videos) - 8} more"
+                parts.append("Source video files were not found (preview unavailable):\n" + listed)
+            QMessageBox.warning(self, "Load Results from TXT", "\n\n".join(parts))
+
+        return total_candidates, errors
+
     def _start(self):
+        for widget in (self.minimum, self.maximum, self.rate, self.count,
+                       self.min_visual, self.min_motion):
+            widget.interpretText()
+        self._save_preferences()
         folder = Path(self.folder.text().strip())
         if not folder.is_dir():
             QMessageBox.warning(self, "Folder", "Select an existing folder.")
@@ -555,13 +715,9 @@ class MainWindow(QMainWindow):
             exts = ", ".join(sorted(VIDEO_EXTENSIONS))
             QMessageBox.information(self, "No videos", f"No supported video files ({exts}) were found in that folder.")
             return
-        self.current_key = None
-        for preview_worker in list(self.preview_workers.values()):
-            preview_worker.cancel()
-        self.preview_pending.clear()
-        self.preview_window.close()
-        self.file_origins.clear()
+        self._reset_preview_state()
         self.candidates.setRowCount(0)
+        self.preview_selected.setEnabled(False)
         self.empty_state.setText("Scanning files. Candidates will appear as each file finishes.")
         self.empty_state.show()
         self.files.setRowCount(len(paths))
@@ -587,6 +743,7 @@ class MainWindow(QMainWindow):
         self.runner.finished.connect(self.thread.quit)
         self.thread.finished.connect(self._batch_done)
         self.start.setEnabled(False)
+        self.load_results.setEnabled(False)
         self.cancel.setEnabled(True)
         self.thread.start()
 
@@ -638,24 +795,7 @@ class MainWindow(QMainWindow):
                     if self.row_by_path.get(existing_path, self.total) > file_order:
                         insert_at = existing_row
                         break
-            for offset, candidate in enumerate(result["results"]):
-                row = insert_at + offset
-                self.candidates.insertRow(row)
-                values = [Path(path).name, timestamp(candidate["start"]), timestamp(candidate["end"]),
-                          f"{candidate['end'] - candidate['start']:.3f}s", f"{candidate['visual']:.3f}",
-                          f"{candidate['motion']:.3f}", ", ".join(candidate["warnings"])]
-                for column, value in enumerate(values):
-                    item = QTableWidgetItem(value)
-                    item.setData(Qt.ItemDataRole.UserRole, (path, candidate))
-                    if column == 0:
-                        tip = path
-                    elif column in (4, 5):
-                        tip = f"{value} (combined: {candidate['score']:.3f})"
-                    else:
-                        tip = value
-                    item.setToolTip(tip)
-                    self.candidates.setItem(row, column, item)
-                self.empty_state.hide()
+            self._insert_candidate_rows(insert_at, path, result["results"])
         self._file_row(self.row_by_path[path], path, stage, "100%")
 
     def _cancel(self):
@@ -666,6 +806,7 @@ class MainWindow(QMainWindow):
 
     def _batch_done(self):
         self.start.setEnabled(True)
+        self.load_results.setEnabled(True)
         self.cancel.setEnabled(False)
         self.overall.setText(f"Finished: {self.completed} / {self.total} files")
         if not self.candidates.rowCount():
@@ -699,6 +840,9 @@ class MainWindow(QMainWindow):
         self.preview_window.activateWindow()
         if key in self.preview_cache:
             self._play(key, self.preview_cache[key])
+            return
+        if not Path(path).is_file():
+            self.preview_status.setText("Preview failed: source video file was not found: " + path)
             return
         if key in self.preview_pending:
             self.preview_status.setText("Creating preview…")

@@ -136,6 +136,7 @@ def main():
         QTimer.singleShot(30000, app.quit)
         QTimer.singleShot(0, window._start)
         app.exec()
+        timer.stop()
         if "error" in state:
             raise state["error"]
         if window.thread:
@@ -169,6 +170,64 @@ def main():
         restored._finished_file({"path": "b.mkv", "info": {}, "results": [sample_cand], "report": "b.mkv.loops.txt"})
         restored._finished_file({"path": "a.mp4", "info": {}, "results": [sample_cand], "report": "a.mp4.loops.txt"})
         assert [restored.candidates.item(r, 0).text() for r in range(restored.candidates.rowCount())] == ["a.mp4", "b.mkv"]
+
+        # Verify loading saved TXT reports back into a fresh window and previewing a loaded candidate.
+        assert restored.load_results.text() == "Load Results from TXT"
+        assert restored.load_results.isEnabled()
+        reports = sorted(folder.glob("*.loops.txt"))
+        bogus_txt = folder / "not_a_report.txt"
+        bogus_txt.write_text("unrelated text\n", encoding="utf-8")
+        loaded_count, load_errors = restored._load_report_files([*reports, bogus_txt], show_dialogs=False)
+        assert loaded_count == window.candidates.rowCount()
+        assert len(load_errors) == 1
+        assert restored.files.rowCount() == 2
+        assert restored.candidates.rowCount() == loaded_count
+        assert restored.empty_state.isHidden()
+        assert not restored.preview_selected.isEnabled()
+        restored.candidates.selectRow(0)
+        assert restored.preview_selected.isEnabled()
+        assert restored.preview_window.isVisible()
+        loaded_preview = {"ok": False}
+
+        def _check_loaded_preview():
+            if restored.preview_cache and restored.player.duration() > 0 and not restored.preview_threads:
+                loaded_preview["ok"] = True
+                app.quit()
+
+        load_timer = QTimer()
+        load_timer.timeout.connect(_check_loaded_preview)
+        load_timer.start(100)
+        QTimer.singleShot(15000, app.quit)
+        app.exec()
+        load_timer.stop()
+        assert loaded_preview["ok"]
+
+        # Verify preference edits persist immediately without closing the window (e.g. abrupt exit).
+        restored.minimum.setValue(3.25)
+        restored.maximum.setValue(18.5)
+        restored.rate.setValue(7.5)
+        restored.count.setValue(15)
+        restored.min_visual.setValue(0.985)
+        restored.min_motion.setValue(0.975)
+        restored.parallel.setCurrentIndex(restored.parallel.findData(1))
+        fresh_settings = QSettings(str(folder / "ui.ini"), QSettings.Format.IniFormat)
+        reopened = MainWindow(fresh_settings)
+        assert reopened.minimum.value() == 3.25
+        assert reopened.maximum.value() == 18.5
+        assert reopened.rate.value() == 7.5
+        assert reopened.count.value() == 15
+        assert reopened.min_visual.value() == 0.985
+        assert reopened.min_motion.value() == 0.975
+        assert reopened.parallel.currentData() == 1
+        reopened.reset_preferences.click()
+        reopened_after_reset = MainWindow(QSettings(str(folder / "ui.ini"), QSettings.Format.IniFormat))
+        assert reopened_after_reset.minimum.value() == 5.0
+        assert reopened_after_reset.maximum.value() == 30.0
+        assert reopened_after_reset.min_visual.value() == 0.95
+        assert reopened_after_reset.min_motion.value() == 0.95
+        assert reopened_after_reset.parallel.currentData() == 0
+        assert reopened_after_reset.close()
+        assert reopened.close()
         assert restored.close()
 
 

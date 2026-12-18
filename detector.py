@@ -22,6 +22,17 @@ import numpy as np
 TIME_BASE = re.compile(r"\bconfig in time_base:\s*(\d+)/(\d+)")
 PTS_INT = re.compile(r"\bpts:\s*(-?\d+)")
 PTS_TIME = re.compile(r"\bpts_time:([^\s]+)")
+_REPORT_RANK = re.compile(
+    r"^\s*\d+\.\s+(\d+):(\d{2}):(\d{2})\.(\d{3})\s*->\s*(\d+):(\d{2}):(\d{2})\.(\d{3})\b"
+)
+_REPORT_PTS = re.compile(
+    r"^\s*source PTS:\s*start=([+-]?\d+(?:\.\d+)?)s\s+end=([+-]?\d+(?:\.\d+)?)s\s*$"
+)
+_REPORT_SCORES = re.compile(
+    r"^\s*visual=([+-]?\d+(?:\.\d+)?)\s+motion=([+-]?\d+(?:\.\d+)?)\s+combined=([+-]?\d+(?:\.\d+)?)\s*$"
+)
+_REPORT_WARNINGS = re.compile(r"^\s*warnings:\s*(.*?)\s*$")
+_REPORT_SUFFIX = re.compile(r"\.loops(?:-\d+)?\.txt$", re.IGNORECASE)
 LUMA_WEIGHTS = np.array([0.299, 0.587, 0.114], dtype=np.float32)
 VIDEO_EXTENSIONS = frozenset({
     ".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".wmv", ".flv", ".ts", ".mts", ".m2ts",
@@ -691,6 +702,114 @@ def write_report(source: Path, info: dict, settings: Settings, results: list[Can
     with destination.open("x", encoding="utf-8") as handle:
         handle.write("\n".join(lines) + "\n")
     return destination
+
+
+def _resolve_report_video(report: Path, source_name: str | None, header_path: str | None) -> Path:
+    candidates: list[Path] = []
+    if header_path:
+        candidates.append(Path(header_path))
+    if source_name:
+        candidates.append(report.parent / source_name)
+    derived = _REPORT_SUFFIX.sub("", report.name)
+    if derived and derived != report.name:
+        candidates.append(report.parent / derived)
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    if candidates:
+        return candidates[0]
+    raise ValueError(f"{report.name} does not specify a source video path.")
+
+
+def read_report(report: Path) -> dict:
+    report = Path(report)
+    text = report.read_text(encoding="utf-8-sig")
+    source_name: str | None = None
+    header_path: str | None = None
+    start_time: str | None = None
+    reason: str | None = None
+    recognized = False
+    results: list[Candidate] = []
+    current: dict | None = None
+
+    def flush():
+        nonlocal current
+        if current is None:
+            return
+        start = current.get("start")
+        end = current.get("end")
+        visual = current.get("visual")
+        motion = current.get("motion")
+        score = current.get("score")
+        if None in (start, end, visual, motion, score):
+            raise ValueError(f"Incomplete candidate entry in {report.name}.")
+        if not (math.isfinite(start) and math.isfinite(end) and end > start):
+            raise ValueError(f"Invalid candidate timestamps in {report.name}.")
+        results.append(Candidate(start, end, visual, motion, score, current.get("warnings", [])))
+        current = None
+
+    for line in text.splitlines():
+        if current is None:
+            if line.startswith("Source: "):
+                source_name = line[len("Source: "):].strip()
+                continue
+            if line.startswith("Path: "):
+                header_path = line[len("Path: "):].strip()
+                recognized = True
+                continue
+            if line.startswith("Stream start time: "):
+                start_time = line[len("Stream start time: "):].strip()
+                continue
+            if line.startswith("Endpoint convention: "):
+                recognized = True
+                continue
+            if line.startswith("No eligible candidate: "):
+                reason = line[len("No eligible candidate: "):].strip()
+                recognized = True
+                continue
+        match = _REPORT_RANK.match(line)
+        if match:
+            flush()
+            recognized = True
+            sh, sm, ss, sms, eh, em, es, ems = map(int, match.groups())
+            current = {
+                "start": sh * 3600 + sm * 60 + ss + sms / 1000.0,
+                "end": eh * 3600 + em * 60 + es + ems / 1000.0,
+                "warnings": [],
+            }
+            continue
+        if current is not None:
+            match = _REPORT_PTS.match(line)
+            if match:
+                current["start"] = float(match.group(1))
+                current["end"] = float(match.group(2))
+                continue
+            match = _REPORT_SCORES.match(line)
+            if match:
+                current["visual"] = float(match.group(1))
+                current["motion"] = float(match.group(2))
+                current["score"] = float(match.group(3))
+                continue
+            match = _REPORT_WARNINGS.match(line)
+            if match:
+                raw = match.group(1).strip()
+                if not raw or raw.lower() == "none":
+                    current["warnings"] = []
+                else:
+                    current["warnings"] = [item.strip() for item in raw.split(",") if item.strip()]
+                continue
+    flush()
+
+    if not recognized:
+        raise ValueError(f"{report.name} is not a Video Loop Finder report.")
+    video_path = _resolve_report_video(report, source_name, header_path)
+    return {
+        "path": str(video_path),
+        "info": {"start_time": start_time},
+        "results": [asdict(item) for item in results],
+        "report": str(report),
+        "reason": reason,
+    }
 
 
 def worker(path: str, settings: Settings, cancel, progress_queue):

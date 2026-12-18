@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from detector import Settings, _appearance, _decode, _refine_pair, probe, scan, tool, write_report
+from detector import Candidate, Settings, _appearance, _decode, _refine_pair, probe, read_report, scan, tool, write_report
 
 
 def ffmpeg(*args):
@@ -171,6 +171,60 @@ class DetectorTests(unittest.TestCase):
             Settings(results_per_file=0)
         with self.assertRaises(ValueError):
             Settings(min_visual=1.2)
+
+    def test_read_report_roundtrip_moved_folder_and_errors(self):
+        with tempfile.TemporaryDirectory(prefix="loop-report-test-") as tmp:
+            folder = Path(tmp)
+            clip = folder / "sample clip.mp4"
+            clip.write_bytes(b"placeholder")
+            info = {
+                "duration": 12.5,
+                "width": 1920,
+                "height": 1080,
+                "codec": "h264",
+                "rotation": 0,
+                "avg_frame_rate": "30/1",
+                "start_time": "10.250000",
+            }
+            settings = Settings(5, 30, 5, 10, min_visual=0.95, min_motion=0.95)
+            candidates = [
+                Candidate(10.5, 15.75, 0.991, 0.987, 0.989, []),
+                Candidate(11.125, 17.5, 0.962, 0.955, 0.959, ["mostly static", "near-black match"]),
+            ]
+            report = write_report(clip, info, settings, candidates)
+            parsed = read_report(report)
+            self.assertEqual(Path(parsed["path"]), clip)
+            self.assertEqual(parsed["info"]["start_time"], "10.250000")
+            self.assertIsNone(parsed["reason"])
+            self.assertEqual(len(parsed["results"]), 2)
+            self.assertAlmostEqual(parsed["results"][0]["start"], 10.5, places=6)
+            self.assertAlmostEqual(parsed["results"][0]["end"], 15.75, places=6)
+            self.assertAlmostEqual(parsed["results"][0]["visual"], 0.991, places=3)
+            self.assertAlmostEqual(parsed["results"][0]["motion"], 0.987, places=3)
+            self.assertAlmostEqual(parsed["results"][0]["score"], 0.989, places=3)
+            self.assertEqual(parsed["results"][0]["warnings"], [])
+            self.assertEqual(parsed["results"][1]["warnings"], ["mostly static", "near-black match"])
+
+            # Simulate moving the folder: Path header points to a dead location, sibling video exists.
+            moved_report = folder / "sample clip.mp4.loops-moved.txt"
+            moved_report.write_text(
+                report.read_text(encoding="utf-8").replace(str(clip), str(folder / "missing_dir" / clip.name)),
+                encoding="utf-8",
+            )
+            parsed_moved = read_report(moved_report)
+            self.assertEqual(Path(parsed_moved["path"]), clip)
+
+            # Zero-candidate report with reason.
+            empty_report = write_report(clip, info, settings, [], reason="Video is shorter than the minimum loop duration.")
+            parsed_empty = read_report(empty_report)
+            self.assertEqual(parsed_empty["results"], [])
+            self.assertIn("shorter", parsed_empty["reason"])
+
+            # Invalid text file must be rejected.
+            bogus = folder / "notes.txt"
+            bogus.write_text("just some random notes\nnot a loop report\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                read_report(bogus)
 
 
 if __name__ == "__main__":
