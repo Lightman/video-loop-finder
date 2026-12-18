@@ -11,12 +11,23 @@ set "VENV_DIR=%~dp0.venv"
 set "PYTHON_EXE=%VENV_DIR%\Scripts\python.exe"
 set "MARKER=%VENV_DIR%\.deps_installed"
 
-if exist "%PYTHON_EXE%" goto :check_deps
+if not exist "%VENV_DIR%" goto :create_venv
+if not exist "%PYTHON_EXE%" goto :broken_venv
+"%PYTHON_EXE%" -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) and sys.prefix != sys.base_prefix else 1)" >nul 2>nul
+if not errorlevel 1 goto :check_deps
 
+:broken_venv
+echo Existing virtual environment in .venv is broken; recreating...
+
+:create_venv
 call :find_python
 if errorlevel 1 goto :no_python
+if not exist "%VENV_DIR%" goto :make_venv
+rmdir /s /q "%VENV_DIR%"
+if exist "%VENV_DIR%" goto :remove_venv_failed
 
-echo First-time setup: creating virtual environment in .venv...
+:make_venv
+echo Creating virtual environment in .venv...
 %BASE_PY% -m venv "%VENV_DIR%"
 if errorlevel 1 goto :setup_failed
 goto :install_deps
@@ -31,7 +42,7 @@ if not errorlevel 1 (
 
 :install_deps
 echo Installing dependencies from requirements.txt (this only happens once)...
-"%PYTHON_EXE%" -m pip install -r "%~dp0requirements.txt"
+"%PYTHON_EXE%" -m pip install --disable-pip-version-check -r "%~dp0requirements.txt"
 if errorlevel 1 goto :setup_failed
 type nul > "%MARKER%"
 
@@ -68,6 +79,13 @@ echo FFmpeg (ffmpeg and ffprobe) was not found on PATH.
 echo Install it in PowerShell or Command Prompt with:
 echo   winget install Gyan.FFmpeg
 echo Then close this window and double-click launch.bat again.
+pause
+exit /b 1
+
+:remove_venv_failed
+echo.
+echo Could not remove the broken .venv folder.
+echo Close any running instances or delete .venv manually, then try running launch.bat again.
 pause
 exit /b 1
 
